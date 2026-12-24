@@ -40,11 +40,16 @@ PgBackend::PgBackend(Options opt) : opt_(std::move(opt)) {
             throw std::runtime_error("PostgreSQL connect failed: " + err);
         }
 
-        // Prepare statements on this connection
-        prepare_statements(conn);
-
         pool_all_.push_back(conn);
         pool_free_.push_back(conn);
+
+        // Prepare statements on this connection
+        try {
+            prepare_statements(conn);
+        } catch (...) {
+            for (PGconn* c : pool_all_) PQfinish(c);
+            throw;
+        }
     }
 #endif
 }
@@ -73,7 +78,6 @@ void PgBackend::ConnHandle::release() {
 #endif
 
 bool PgBackend::cache_get(uint64_t sig, std::vector<uint8_t>& out) {
-    const uint64_t t = now_ns();
     const uint64_t ttl_ns = static_cast<uint64_t>(opt_.cache_ttl_ms) * 1000ULL * 1000ULL;
 
     std::lock_guard<std::mutex> lk(cache_mu_);
@@ -81,7 +85,9 @@ bool PgBackend::cache_get(uint64_t sig, std::vector<uint8_t>& out) {
     if (it == cache_.end()) return false;
 
     if (ttl_ns > 0) {
-        uint64_t age = t - it->second.last_refresh_ns;
+        // Read the clock with the lock held: an earlier time could be older than
+        // last_refresh_ns, and the unsigned age would wrap around to a huge value
+        uint64_t age = now_ns() - it->second.last_refresh_ns;
         if (age > ttl_ns) return false;
     }
 
@@ -226,6 +232,11 @@ std::vector<uint8_t> PgBackend::process(uint64_t sig) {
 
     // 2) Cache miss -> acquire conn, query bucket
     auto handle = acquire_conn();
+    if (PQstatus(handle.conn) != CONNECTION_OK) {
+        // Lost during an earlier query (e.g. database restart): reconnect
+        PQreset(handle.conn);
+        prepare_statements(handle.conn);
+    }
     std::vector<uint8_t> out = query_bucket(handle.conn, sig);
 
     // 3) Store in cache and return

@@ -1,3 +1,6 @@
+# WAIT_FOR_PORT falls back to /dev/tcp when nc is missing, and only bash has that
+SHELL := /bin/bash
+
 CXX := g++
 CXXFLAGS := -std=c++20 -O3 -DNDEBUG -pthread -Wall -Wextra
 LDFLAGS := -pthread
@@ -20,6 +23,8 @@ SRCS_CLIENT := src/client.cpp src/util_args.cpp
 SRCS_PG_CONNECT_TEST := tests/pg_connect_test.cpp
 SRCS_PG_RW_TEST := tests/pg_rw_test.cpp
 
+HDRS := $(wildcard src/*.hpp)
+
 HOST ?= 127.0.0.1
 PORT ?= 9090
 THREADS ?= 8
@@ -35,6 +40,9 @@ ifeq ($(USE_PG),1)
   LDLIBS += -lpq
 endif
 
+# Named after USE_PG, so switching between BACKEND=mem and BACKEND=pg rebuilds the server
+USE_PG_STAMP := $(BIN)/.use_pg_$(USE_PG)
+
 BATCH_MAX ?= 32
 LOW_WATERMARK ?= 64
 BATCH_TIMEOUT_US ?= 50
@@ -43,7 +51,7 @@ PG_CONNINFO ?= "host=127.0.0.1 port=5432 dbname=perf user=perf password=perf"
 PG_POOL_SIZE ?= 8
 PG_CACHE_TTL_MS ?= 2000
 PG_MAX_CACHE ?= 4096
-PG_MAX_ROWS ?= 0
+PG_MAX_ROWS ?= 50
 
 REQUESTS ?= 600000
 CONCURRENCY ?= 32
@@ -168,11 +176,15 @@ build: $(SERVER) $(CLIENT)
 	  echo "Building with PostgreSQL support (USE_PG=1)"; \
 	fi
 
-$(SERVER): $(SRCS_SERVER) | $(BIN)
-	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS) $(LDLIBS)
+$(USE_PG_STAMP): | $(BIN)
+	@rm -f $(BIN)/.use_pg_*
+	@touch $@
 
-$(CLIENT): $(SRCS_CLIENT) | $(BIN)
-	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS)
+$(SERVER): $(SRCS_SERVER) $(HDRS) $(USE_PG_STAMP) | $(BIN)
+	$(CXX) $(CXXFLAGS) -o $@ $(SRCS_SERVER) $(LDFLAGS) $(LDLIBS)
+
+$(CLIENT): $(SRCS_CLIENT) $(HDRS) | $(BIN)
+	$(CXX) $(CXXFLAGS) -o $@ $(SRCS_CLIENT) $(LDFLAGS)
 
 # ---------- tests ----------
 

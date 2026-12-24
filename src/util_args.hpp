@@ -22,7 +22,7 @@ struct Config {
     int pg_pool_size = 8;
     int pg_cache_ttl_ms = 2000;
     int pg_max_cache_entries = 4096;
-    int pg_max_rows_per_sig = 0;   // 0 = unlimited
+    int pg_max_rows_per_sig = 50;  // 0 = unlimited
 };
 
 Config parse_args(int argc, char** argv);

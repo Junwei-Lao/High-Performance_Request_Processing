@@ -10,12 +10,14 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <cstring>
+#include <exception>
 #include <iostream>
 #include <memory>
 
@@ -31,8 +33,45 @@ static void handle_signal(int) {
     }
 }
 
-void run_server(const Config& cfg) {
+int run_server(const Config& cfg) {
     std::cout << "[server] Starting...\n" << std::flush;
+
+    // Writing to a client that already disconnected must fail with EPIPE instead
+    // of killing the process
+    std::signal(SIGPIPE, SIG_IGN);
+
+    // -------------------------
+    // Backend selection
+    // (before the port opens, so clients never reach a server without a backend)
+    // -------------------------
+    std::unique_ptr<Backend> backend;
+
+    if (cfg.backend == "pg") {
+#ifdef USE_PG
+        PgBackend::Options popt;
+        popt.conninfo = cfg.pg_conninfo;
+        popt.pool_size = cfg.pg_pool_size;
+        popt.cache_ttl_ms = cfg.pg_cache_ttl_ms;
+        popt.max_cache_entries = cfg.pg_max_cache_entries;
+        popt.max_rows_per_sig = cfg.pg_max_rows_per_sig;
+
+        try {
+            backend = std::make_unique<PgBackend>(popt);
+        } catch (const std::exception& e) {
+            std::cerr << "[server] " << e.what() << "\n";
+            return 1;
+        }
+        std::cout << "[server] Using PostgreSQL backend\n";
+#else
+        std::cerr << "[server] Built without PostgreSQL support\n";
+        return 1;
+#endif
+    } else {
+        backend = std::make_unique<MemBackend>();
+        std::cout << "[server] Using in-memory backend\n";
+    }
+
+    std::cout << std::flush;
 
     // -------------------------
     // Socket setup
@@ -40,7 +79,7 @@ void run_server(const Config& cfg) {
     int s = ::socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) {
         perror("socket");
-        return;
+        return 1;
     }
     g_listen_fd = s;
 
@@ -49,14 +88,11 @@ void run_server(const Config& cfg) {
 
     int opt = 1;
 
-    // allow fast restart after benchmark runs
+    // allow fast restart after benchmark runs (not SO_REUSEPORT: it would let a second
+    // server share the port and take part of the requests)
     if (::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
         perror("setsockopt(SO_REUSEADDR)");
     }
-
-#ifdef SO_REUSEPORT
-    ::setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
-#endif
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -77,47 +113,18 @@ void run_server(const Config& cfg) {
         perror("bind");
         ::close(s);
         g_listen_fd = -1;
-        return;
+        return 1;
     }
 
-    if (::listen(s, 128) < 0) {
+    if (::listen(s, SOMAXCONN) < 0) {
         perror("listen");
         ::close(s);
         g_listen_fd = -1;
-        return;
+        return 1;
     }
 
     std::cout << "[server] Bound and listening on "
               << cfg.host << ":" << cfg.port << "\n" << std::flush;
-
-    // -------------------------
-    // Backend selection
-    // -------------------------
-    std::unique_ptr<Backend> backend;
-
-    if (cfg.backend == "pg") {
-#ifdef USE_PG
-        PgBackend::Options popt;
-        popt.conninfo = cfg.pg_conninfo;
-        popt.pool_size = cfg.pg_pool_size;
-        popt.cache_ttl_ms = cfg.pg_cache_ttl_ms;
-        popt.max_cache_entries = cfg.pg_max_cache_entries;
-        popt.max_rows_per_sig = cfg.pg_max_rows_per_sig;
-
-        backend = std::make_unique<PgBackend>(popt);
-        std::cout << "[server] Using PostgreSQL backend\n";
-#else
-        std::cerr << "[server] Built without PostgreSQL support\n";
-        ::close(s);
-        g_listen_fd = -1;
-        return;
-#endif
-    } else {
-        backend = std::make_unique<MemBackend>();
-        std::cout << "[server] Using in-memory backend\n";
-    }
-
-    std::cout << std::flush;
 
     // -------------------------
     // Queues
@@ -128,10 +135,9 @@ void run_server(const Config& cfg) {
     // -------------------------
     // Workers
     // -------------------------
-    if (cfg.batch)
-        start_workers_batch(cfg.threads, batch, *backend);
-    else
-        start_workers_fifo(cfg.threads, fifo, *backend);
+    auto workers = cfg.batch
+        ? start_workers_batch(cfg.threads, batch, *backend)
+        : start_workers_fifo(cfg.threads, fifo, *backend);
 
     std::cout << "[server] Workers started\n" << std::flush;
 
@@ -147,6 +153,11 @@ void run_server(const Config& cfg) {
             perror("accept");
             continue;
         }
+
+        // Requests are read on this thread, so don't let a client that connects
+        // but sends nothing block everyone else forever
+        timeval read_timeout{1, 0};
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &read_timeout, sizeof(read_timeout));
 
         char buf[1024];
         int n = static_cast<int>(::read(fd, buf, sizeof(buf) - 1));
@@ -175,5 +186,12 @@ void run_server(const Config& cfg) {
         g_listen_fd = -1;
     }
 
+    // The workers use the queues and the backend, which are destroyed on return, so
+    // let them answer what is still queued and wait for them to finish
+    batch.stop();
+    fifo.stop();
+    for (auto& t : workers) t.join();
+
     std::cout << "[server] Shutdown\n" << std::flush;
+    return 0;
 }
